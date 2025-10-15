@@ -5,13 +5,13 @@ import 'package:url_launcher/url_launcher.dart';
 
 void main() => runApp(const MyApp());
 
-/// React dev server port (ex: 3000 / 5173 등)
+/// React dev server port
 const int FRONT_PORT = 3000;
 
-/// Android 에뮬레이터용 호스트 매핑
+/// Android 에뮬레이터용 localhost 매핑
 String hostForEmulator() {
-  if (Platform.isAndroid) return '10.0.2.2'; // PC의 localhost
-  if (Platform.isIOS) return 'localhost'; // iOS 시뮬레이터는 그대로
+  if (Platform.isAndroid) return '10.0.2.2';
+  if (Platform.isIOS) return 'localhost';
   return 'localhost';
 }
 
@@ -19,7 +19,7 @@ class MyApp extends StatelessWidget {
   const MyApp({super.key});
   @override
   Widget build(BuildContext context) {
-    final initialUrl = Uri.parse('http://${hostForEmulator()}:$FRONT_PORT');
+    final initialUrl = Uri.parse('https://squirrellogistics.vercel.app');
     return MaterialApp(
       debugShowCheckedModeBanner: false,
       home: WebApp(initialUrl: initialUrl),
@@ -40,7 +40,6 @@ class _WebAppState extends State<WebApp> {
   double _progress = 0;
 
   bool _isSameOrigin(Uri uri) {
-    // 개발 중 동일 오리진(10.0.2.2/localhost/127.0.0.1)은 웹뷰 내 탐색 허용
     final allowedHosts = {
       '10.0.2.2',
       'localhost',
@@ -54,7 +53,8 @@ class _WebAppState extends State<WebApp> {
   void initState() {
     super.initState();
 
-    _controller = WebViewController()
+    final params = const PlatformWebViewControllerCreationParams();
+    final controller = WebViewController.fromPlatformCreationParams(params)
       ..setJavaScriptMode(JavaScriptMode.unrestricted)
       ..setBackgroundColor(const Color(0x00000000))
       ..setNavigationDelegate(
@@ -62,28 +62,75 @@ class _WebAppState extends State<WebApp> {
           onProgress: (p) => setState(() => _progress = p / 100),
           onNavigationRequest: (req) async {
             final uri = Uri.parse(req.url);
-            // 동일 오리진은 웹뷰에서 열고, 그 외는 외부 브라우저로
-            if (_isSameOrigin(uri)) return NavigationDecision.navigate;
 
-            final ok = await launchUrl(
-              uri,
-              mode: LaunchMode.externalApplication,
-            );
-            return ok
-                ? NavigationDecision.prevent
-                : NavigationDecision.navigate;
+            // React → Flutter custom scheme 콜백
+            if (uri.scheme == "flutter" && uri.host == "postcode") {
+              final address = uri.queryParameters["address"];
+              final type = uri.queryParameters["type"];
+
+              print("주소 검색 결과: $address");
+              // React로도 다시 넘기고 싶으면:
+              _controller.runJavaScript(
+                "window.setSelectedAddress('$address', '$type');",
+              );
+              return NavigationDecision.prevent;
+            }
+
+            // Daum postcode 페이지는 외부 브라우저로 열기
+            if (uri.host.contains("postcode.map.daum.net")) {
+              await launchUrl(uri, mode: LaunchMode.externalApplication);
+              return NavigationDecision.prevent;
+            }
+
+            return NavigationDecision.navigate;
+          },
+          onPageFinished: (url) {
+            _controller.runJavaScript("window.IS_FLUTTER_WEBVIEW = true;");
           },
         ),
       )
       ..loadRequest(widget.initialUrl);
+
+    _controller = controller;
+
+    const overrideWindowOpenJS = '''
+      (function() {
+        window.IS_FLUTTER_WEBVIEW = true;
+        console.log("✅ Flutter WebView flag injected");
+
+        const _open = window.open;
+        window.open = function(url, name, features) {
+          if (url && url.indexOf('postcode') !== -1) {
+            url = url.replace(/^http:/, 'https:'); // http → https
+            console.log("📮 forcing https postcode:", url);
+            window.location.href = url;
+            return null;
+          }
+          return _open.apply(window, arguments);
+        };
+
+        const observer = new MutationObserver(() => {
+          document.querySelectorAll("iframe[src^='http://postcode.map.daum.net']").forEach(iframe => {
+            iframe.src = iframe.src.replace(/^http:/, "https:");
+            console.log("🔄 patched iframe src:", iframe.src);
+          });
+        });
+        observer.observe(document.body, { childList: true, subtree: true });
+      })();
+      ''';
+
+    // 로드 직후 JS 주입
+    Future.delayed(const Duration(seconds: 1), () {
+      _controller.runJavaScript(overrideWindowOpenJS);
+    });
   }
 
   Future<bool> _onWillPop() async {
     if (await _controller.canGoBack()) {
       _controller.goBack();
-      return false; // 앱 종료 막기
+      return false;
     }
-    return true; // 더 이상 뒤로갈 페이지 없으면 앱 종료
+    return true;
   }
 
   @override
